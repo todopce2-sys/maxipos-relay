@@ -7,6 +7,16 @@ cliente esté detrás de un router sin IP fija ni puerto abierto.
 Flujo:
   [App móvil] ──HTTP──► [Relay] ──WebSocket──► [MaxiPOS en PC cliente]
                                 ◄──────────────────────────────────────
+
+Variables de entorno (Render; nunca los valores en el repositorio):
+  LICENCIAS_URL              URL de Licencias (por defecto la de Render).
+  RELAY_AUTH_URL             verificación de la clave de la tienda (ficha 73).
+  RELAY_AVISO_SECRETO        firma de los avisos de la tienda (ficha 73).
+  RELAY_PERMITIR_SIN_CLAVE   "1" deja conectar PC sin clave (instaladores viejos).
+  RELAY_SIN_CLAVE_CUITS      ficha 111: si está definida, la conexión sin clave
+                             vale solo para estos CUIT (separados por coma).
+  RELAY_LICENCIAS_SECRETO    ficha 111: secreto compartido con Licencias (el
+                             mismo valor en los dos servicios, mín. 32).
 """
 
 import asyncio
@@ -57,16 +67,21 @@ async def obtener_acceso_web(cuit: str) -> dict | None:
     if cacheado and cacheado[0] > ahora:
         return cacheado[1]
 
+    # Ficha 111, etapa 3: con el secreto, Licencias responde completo aunque
+    # tenga apagada la respuesta pública (WEB_ACCESO_PUBLICO_COMPLETO=0).
+    secreto = os.getenv("RELAY_LICENCIAS_SECRETO", "").strip()
+    encabezados = {"X-Relay-Secreto": secreto} if len(secreto) >= 32 else {}
     try:
         async with httpx.AsyncClient(timeout=8) as client:
             respuesta = await client.get(
                 f"{LICENCIAS_URL}/licencia/web-acceso",
                 params={"cuit": cuit},
+                headers=encabezados,
             )
         respuesta.raise_for_status()
         acceso = respuesta.json()
     except (httpx.HTTPError, ValueError) as error:
-        log.warning("No se pudo verificar MaxiPOS Web para CUIT=%s: %s", cuit, error)
+        log.warning("No se pudo verificar MaxiPOS Web para CUIT=…%s: %s", _clave_cuit(cuit)[-4:], type(error).__name__)
         return None
 
     web_access_cache[cuit] = (ahora + WEB_ACCESS_CACHE_SECS, acceso)
@@ -224,6 +239,83 @@ async def verificar_clave_relay(cuit: str, credencial: str) -> Optional[bool]:
         return None
 
 
+# ── Ficha 111, etapa 3: identidad por licencia y PC ──────────────────────────
+# La PC manda "X-MaxiPOS-Licencia: <cliente_id>.<fingerprint>". Licencias dice
+# qué CUIT tiene registrado esa licencia; se acepta solo si es el de la URL.
+# Secreto compartido con Licencias: RELAY_LICENCIAS_SECRETO (mín. 32).
+IDENTIDAD_LICENCIA = re.compile(r"([1-9][0-9]{0,9})\.([0-9a-f]{64})")
+
+
+def _secreto_licencias() -> str:
+    secreto = os.getenv("RELAY_LICENCIAS_SECRETO", "").strip()
+    return secreto if len(secreto) >= 32 else ""
+
+
+def _url_licencias_segura() -> bool:
+    destino = urlparse(LICENCIAS_URL)
+    return destino.scheme == "https" or (
+        destino.scheme == "http" and destino.hostname in {"127.0.0.1", "::1"}
+    )
+
+
+async def verificar_licencia_relay(cliente_id: int, fingerprint: str) -> str | bool | None:
+    """CUIT registrado (str) = autorizada; False = Licencias la rechazó (se
+    puede recordar); None = no se pudo preguntar (sin secreto, Licencias
+    caído, 401 por secreto mal cargado): se rechaza sin recordar.
+    El fingerprint nunca va al log.
+    """
+    secreto = _secreto_licencias()
+    if not secreto or not _url_licencias_segura():
+        log.warning("[auth] RELAY_LICENCIAS_SECRETO o LICENCIAS_URL no están configurados")
+        return None
+    try:
+        async with httpx.AsyncClient(timeout=8, follow_redirects=False, trust_env=False) as client:
+            respuesta = await client.post(
+                f"{LICENCIAS_URL}/licencia/relay-auth",
+                headers={"X-Relay-Secreto": secreto},
+                json={"cliente_id": cliente_id, "fingerprint": fingerprint},
+            )
+        if respuesta.status_code != 200:
+            log.warning("[auth] Licencias respondió %s al verificar una licencia", respuesta.status_code)
+            return None
+        datos = respuesta.json()
+        if isinstance(datos, dict) and datos.get("autorizado") is True and isinstance(datos.get("cuit"), str):
+            return _clave_cuit(datos["cuit"])
+        return False
+    except Exception:
+        log.warning("[auth] No se pudo verificar la licencia con Licencias")
+        return None
+
+
+async def _autenticar_licencia(websocket: WebSocket, cuit: str, identidad: str) -> bool:
+    coincide = IDENTIDAD_LICENCIA.fullmatch(identidad)
+    if not coincide:
+        # Formato inválido: se rechaza sin preguntarle a Licencias.
+        log.warning("[auth] CUIT=…%s rechazado:formato-licencia", cuit[-4:])
+        return False
+    cliente_id, fingerprint = int(coincide.group(1)), coincide.group(2)
+    ahora = time.time()
+    huella = hashlib.sha256(f"lic:{cuit}:{cliente_id}:{fingerprint}".encode()).hexdigest()
+    _podar(rechazos, ahora, RECHAZO_RECORDAR_SEGUNDOS, 10000)
+    if huella in rechazos:
+        log.warning("[auth] CUIT=…%s licencia %s rechazada:recordado", cuit[-4:], cliente_id)
+        return False
+    if not _permitir_verificacion(_ip_cliente(websocket), ahora):
+        log.warning("[auth] CUIT=…%s licencia %s rechazada:limite", cuit[-4:], cliente_id)
+        return False
+    resultado = await verificar_licencia_relay(cliente_id, fingerprint)
+    if resultado is None:
+        return False
+    if resultado is False or resultado != cuit:
+        # Licencia rechazada, o es de OTRO CUIT (cierra H5): se recuerda 10 min.
+        rechazos[huella] = time.time()
+        motivo = "licencias" if resultado is False else "otro-cuit"
+        log.warning("[auth] CUIT=…%s licencia %s rechazada:%s", cuit[-4:], cliente_id, motivo)
+        return False
+    log.info("[auth] CUIT=…%s conectado con licencia %s", cuit[-4:], cliente_id)
+    return True
+
+
 async def _autenticar(websocket: WebSocket, cuit: str, credencial: str) -> bool:
     ahora = time.time()
     huella = hashlib.sha256(f"{cuit}:{credencial}".encode()).hexdigest()
@@ -254,15 +346,23 @@ async def _latidos(websocket: WebSocket) -> None:
 async def ws_maxipos(websocket: WebSocket, cuit: str):
     cuit = _clave_cuit(cuit)
     bearer = websocket.headers.get("authorization", "")
+    identidad = websocket.headers.get("x-maxipos-licencia", "").strip()
     if len(cuit) != 11:
         await websocket.close(code=1008, reason="Conexión no autorizada.")
         return
-    if bearer:
-        credencial = bearer[7:].strip() if bearer.startswith("Bearer ") else ""
-        # Formato inválido: se rechaza sin preguntarle a la tienda (cero costo).
-        if not CREDENCIAL.fullmatch(credencial) or not await _autenticar(websocket, cuit, credencial):
+    if bearer or identidad:
+        # Ficha 111, etapa 3: licencia y/o clave de la tienda; alcanza con que
+        # una sirva. Primero la licencia (no cuesta una consulta a Vercel).
+        autorizada = bool(identidad) and await _autenticar_licencia(websocket, cuit, identidad)
+        if not autorizada and bearer:
+            credencial = bearer[7:].strip() if bearer.startswith("Bearer ") else ""
+            # Formato inválido: se rechaza sin preguntarle a la tienda (cero costo).
+            autorizada = bool(CREDENCIAL.fullmatch(credencial)) and await _autenticar(websocket, cuit, credencial)
+        if not autorizada:
             await websocket.close(code=1008, reason="Conexión no autorizada.")
             return
+        # Con licencia o con clave cuenta como "autenticada": una sin clave
+        # nunca la desplaza.
         con_clave = True
     elif _sin_clave_permitida(cuit):
         # A1: una conexión sin clave nunca desplaza a una autenticada del mismo CUIT.
