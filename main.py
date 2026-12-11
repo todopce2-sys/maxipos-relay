@@ -109,13 +109,77 @@ intentos_global: list = []
 autenticadas: set = set()                 # id(websocket) de conexiones con clave
 
 
-def _ip_cliente(websocket: WebSocket) -> str:
+def _ip_cliente(websocket) -> str:
     # Render agrega la IP real al final de X-Forwarded-For; lo de la izquierda
     # lo puede inventar el cliente, así que se toma el último tramo.
+    # Sirve igual para un WebSocket que para un Request HTTP (ficha 111, 1d).
     reenviado = websocket.headers.get("x-forwarded-for", "")
     if reenviado.strip():
         return reenviado.split(",")[-1].strip()
     return websocket.client.host if websocket.client else "desconocida"
+
+
+# ── Ficha 111, etapa 1: cerrar lo peor sin tocar instaladores ────────────────
+
+def _sin_clave_permitida(cuit: str) -> bool:
+    """1a. Conexión sin clave: hace falta RELAY_PERMITIR_SIN_CLAVE=1 y, si
+    RELAY_SIN_CLAVE_CUITS está definida (aunque sea vacía), que el CUIT esté
+    en esa lista. Sin la lista definida, se comporta como antes de la ficha.
+    """
+    if os.getenv("RELAY_PERMITIR_SIN_CLAVE") != "1":
+        return False
+    lista = os.getenv("RELAY_SIN_CLAVE_CUITS")
+    if lista is None:
+        return True
+    return cuit in {_clave_cuit(x) for x in lista.split(",") if _clave_cuit(x)}
+
+
+# 1c. CUIT -> {huella de IP: último momento}. Nunca se guarda la IP en claro.
+ALERTA_VENTANA_SEGUNDOS = 600
+origenes_sin_clave: Dict[str, Dict[str, float]] = {}
+
+
+def _registrar_origen_sin_clave(cuit: str, ip: str, ahora: float) -> None:
+    huella_ip = hashlib.sha256(ip.encode()).hexdigest()[:16]
+    for clave in list(origenes_sin_clave):
+        _podar(origenes_sin_clave[clave], ahora, ALERTA_VENTANA_SEGUNDOS, 50)
+        if not origenes_sin_clave[clave]:
+            origenes_sin_clave.pop(clave, None)
+    vistos = origenes_sin_clave.setdefault(cuit, {})
+    if any(otra != huella_ip for otra in vistos):
+        # Sin CUIT completo ni IP: alcanza para ir a mirar.
+        log.warning("[alerta] CUIT=…%s dos orígenes sin clave en 10 minutos", cuit[-4:])
+    vistos[huella_ip] = ahora
+    while len(origenes_sin_clave) > 10000:
+        origenes_sin_clave.pop(next(iter(origenes_sin_clave)), None)
+
+
+# 1d. Límite de login y recuperación de contraseña a través del proxy.
+LOGIN_RUTAS = {"auth/login", "usuarios/resetear-password"}
+LOGIN_POR_IP_MAX = 10      # por IP y minuto
+LOGIN_POR_CUIT_MAX = 30    # por CUIT y minuto
+MENSAJE_DEMASIADOS_INTENTOS = "Demasiados intentos. Esperá un minuto y volvé a probar."
+logins_ip: Dict[str, list] = {}
+logins_cuit: Dict[str, list] = {}
+
+
+def _es_ruta_login(metodo: str, path: str) -> bool:
+    return metodo == "POST" and re.sub(r"/+", "/", path).strip("/").lower() in LOGIN_RUTAS
+
+
+def _permitir_login(ip: str, cuit: str, ahora: float) -> bool:
+    for mapa in (logins_ip, logins_cuit):
+        for clave in list(mapa):
+            mapa[clave] = [t for t in mapa[clave] if ahora - t < 60]
+            if not mapa[clave]:
+                mapa.pop(clave, None)
+    if len(logins_ip.get(ip, [])) >= LOGIN_POR_IP_MAX or len(logins_cuit.get(cuit, [])) >= LOGIN_POR_CUIT_MAX:
+        return False
+    for mapa, clave in ((logins_ip, ip), (logins_cuit, cuit)):
+        mapa.setdefault(clave, []).append(ahora)
+        while len(mapa) > 10000:
+            mapa.pop(min(mapa, key=lambda k: mapa[k][-1]), None)
+    return True
 
 
 def _permitir_verificacion(ip: str, ahora: float) -> bool:
@@ -200,7 +264,7 @@ async def ws_maxipos(websocket: WebSocket, cuit: str):
             await websocket.close(code=1008, reason="Conexión no autorizada.")
             return
         con_clave = True
-    elif os.getenv("RELAY_PERMITIR_SIN_CLAVE") == "1":
+    elif _sin_clave_permitida(cuit):
         # A1: una conexión sin clave nunca desplaza a una autenticada del mismo CUIT.
         actual = connections.get(cuit)
         if actual is not None and id(actual) in autenticadas:
@@ -208,6 +272,7 @@ async def ws_maxipos(websocket: WebSocket, cuit: str):
             await websocket.close(code=1008, reason="Conexión no autorizada.")
             return
         log.warning("[auth] Conexión antigua sin clave CUIT=…%s", cuit[-4:])
+        _registrar_origen_sin_clave(cuit, _ip_cliente(websocket), time.time())
         con_clave = False
     else:
         await websocket.close(code=1008, reason="Conexión no autorizada.")
@@ -215,6 +280,14 @@ async def ws_maxipos(websocket: WebSocket, cuit: str):
     await websocket.accept()
     anterior = connections.get(cuit)
     connections[cuit] = websocket
+    if not con_clave and anterior is not None and anterior is not websocket and id(anterior) not in autenticadas:
+        # Ficha 111, 1b: la sin clave desplazada se cierra para que la PC
+        # verdadera se entere y reconecte (antes quedaba desenganchada en
+        # silencio porque los latidos le seguían llegando).
+        try:
+            await anterior.close(code=4002, reason="Reemplazada por otra conexión.")
+        except Exception:
+            pass
     if con_clave:
         autenticadas.add(id(websocket))
         # A1: la conexión sin clave desplazada se cierra (podía ser de un tercero).
@@ -342,6 +415,13 @@ async def aviso_tienda(request: Request):
     methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
 )
 async def proxy(cuit: str, path: str, request: Request):
+    # Ficha 111, 1d: antes de todo (ni siquiera se consulta Licencias).
+    if _es_ruta_login(request.method, path) and not _permitir_login(
+        _ip_cliente(request), _clave_cuit(cuit), time.time()
+    ):
+        log.warning("[limite] login CUIT=…%s", _clave_cuit(cuit)[-4:])
+        raise HTTPException(status_code=429, detail=MENSAJE_DEMASIADOS_INTENTOS)
+
     acceso = await obtener_acceso_web(cuit)
     if acceso is None:
         raise HTTPException(
@@ -401,7 +481,12 @@ async def proxy(cuit: str, path: str, request: Request):
             detail="MaxiPOS no respondió a tiempo. Intentá de nuevo.",
         )
     except Exception as e:
-        raise HTTPException(status_code=502, detail=str(e))
+        # Ficha 111, 1e: sin detalle técnico hacia afuera; solo el tipo al log.
+        log.warning("[proxy] Error reenviando CUIT=…%s: %s", _clave_cuit(cuit)[-4:], type(e).__name__)
+        raise HTTPException(
+            status_code=502,
+            detail="No se pudo completar el pedido a MaxiPOS. Intentá de nuevo.",
+        )
     finally:
         pending.pop(req_id, None)
 
