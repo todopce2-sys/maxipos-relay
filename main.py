@@ -20,6 +20,7 @@ Variables de entorno (Render; nunca los valores en el repositorio):
 """
 
 import asyncio
+import contextlib
 import json
 import hashlib
 import hmac
@@ -39,7 +40,34 @@ from fastapi.responses import JSONResponse
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger(__name__)
 
-app = FastAPI(title="MaxiPOS Relay", version="1.0.0")
+# Cliente HTTP compartido (punto d): un único httpx.AsyncClient para todas las
+# verificaciones (Licencias y tienda). Se crea la primera vez que se usa y se
+# cierra al apagar la app. Antes se abría uno nuevo en cada verificación.
+_http: Optional[httpx.AsyncClient] = None
+
+
+def _cliente_http() -> httpx.AsyncClient:
+    global _http
+    if _http is None:
+        _http = httpx.AsyncClient(
+            timeout=httpx.Timeout(8.0, connect=5.0),
+            follow_redirects=False,
+            trust_env=False,
+            limits=httpx.Limits(max_connections=20, max_keepalive_connections=5, keepalive_expiry=30),
+        )
+    return _http
+
+
+@contextlib.asynccontextmanager
+async def _ciclo_de_vida(_app: FastAPI):
+    yield
+    global _http
+    cliente, _http = _http, None
+    if cliente is not None:
+        await cliente.aclose()
+
+
+app = FastAPI(title="MaxiPOS Relay", version="1.0.0", lifespan=_ciclo_de_vida)
 
 app.add_middleware(
     CORSMiddleware,
@@ -58,6 +86,22 @@ TIMEOUT_SECS = 20
 LICENCIAS_URL = os.getenv("LICENCIAS_URL", "https://maxipos-licencias.onrender.com").rstrip("/")
 WEB_ACCESS_CACHE_SECS = 15
 web_access_cache: Dict[str, tuple[float, dict]] = {}
+WEB_ACCESS_CACHE_MAX = 5000   # tope de entradas: el caché ya no crece sin límite
+# Primer tramo de la URL del proxy: CUIT (11 dígitos, a veces con guiones). Todo
+# lo demás (/wp-admin, /favicon.ico, ...) es ruido de bots: 404 sin consultar.
+IDENTIFICADOR_URL = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
+# El regex genérico deja pasar nombres como "wp-admin": además debe ser un CUIT\n# (solo dígitos y guiones, 11 dígitos), que es lo único que acepta el WebSocket.
+CUIT_EN_URL = re.compile(r"[0-9-]+")
+MAX_CUERPO_PROXY = 8 * 1024 * 1024   # 8 MB por pedido que entra al proxy
+
+
+def _podar_acceso_web(ahora: float) -> None:
+    """Saca lo vencido y, si aún pasa el tope, lo que vence primero."""
+    for clave, (vence, _) in list(web_access_cache.items()):
+        if vence <= ahora:
+            web_access_cache.pop(clave, None)
+    while len(web_access_cache) >= WEB_ACCESS_CACHE_MAX:
+        web_access_cache.pop(min(web_access_cache, key=lambda k: web_access_cache[k][0]), None)
 
 
 async def obtener_acceso_web(cuit: str) -> dict | None:
@@ -72,18 +116,18 @@ async def obtener_acceso_web(cuit: str) -> dict | None:
     secreto = os.getenv("RELAY_LICENCIAS_SECRETO", "").strip()
     encabezados = {"X-Relay-Secreto": secreto} if len(secreto) >= 32 else {}
     try:
-        async with httpx.AsyncClient(timeout=8) as client:
-            respuesta = await client.get(
-                f"{LICENCIAS_URL}/licencia/web-acceso",
-                params={"cuit": cuit},
-                headers=encabezados,
-            )
+        respuesta = await _cliente_http().get(
+            f"{LICENCIAS_URL}/licencia/web-acceso",
+            params={"cuit": cuit},
+            headers=encabezados,
+        )
         respuesta.raise_for_status()
         acceso = respuesta.json()
     except (httpx.HTTPError, ValueError) as error:
         log.warning("No se pudo verificar MaxiPOS Web para CUIT=…%s: %s", _clave_cuit(cuit)[-4:], type(error).__name__)
         return None
 
+    _podar_acceso_web(ahora)
     web_access_cache[cuit] = (ahora + WEB_ACCESS_CACHE_SECS, acceso)
     return acceso
 
@@ -226,8 +270,7 @@ async def verificar_clave_relay(cuit: str, credencial: str) -> Optional[bool]:
         log.warning("[auth] RELAY_AUTH_URL no está configurada")
         return None
     try:
-        async with httpx.AsyncClient(timeout=8, follow_redirects=False, trust_env=False) as client:
-            respuesta = await client.post(url, headers={"Authorization": f"Bearer {credencial}"}, json={"cuit": cuit})
+        respuesta = await _cliente_http().post(url, headers={"Authorization": f"Bearer {credencial}"}, json={"cuit": cuit})
         if respuesta.status_code == 200:
             return respuesta.json().get("autorizado") is True
         if respuesta.status_code in (401, 403):
@@ -269,12 +312,11 @@ async def verificar_licencia_relay(cliente_id: int, fingerprint: str) -> str | b
         log.warning("[auth] RELAY_LICENCIAS_SECRETO o LICENCIAS_URL no están configurados")
         return None
     try:
-        async with httpx.AsyncClient(timeout=8, follow_redirects=False, trust_env=False) as client:
-            respuesta = await client.post(
-                f"{LICENCIAS_URL}/licencia/relay-auth",
-                headers={"X-Relay-Secreto": secreto},
-                json={"cliente_id": cliente_id, "fingerprint": fingerprint},
-            )
+        respuesta = await _cliente_http().post(
+            f"{LICENCIAS_URL}/licencia/relay-auth",
+            headers={"X-Relay-Secreto": secreto},
+            json={"cliente_id": cliente_id, "fingerprint": fingerprint},
+        )
         if respuesta.status_code != 200:
             log.warning("[auth] Licencias respondió %s al verificar una licencia", respuesta.status_code)
             return None
@@ -522,6 +564,17 @@ async def proxy(cuit: str, path: str, request: Request):
         log.warning("[limite] login CUIT=…%s", _clave_cuit(cuit)[-4:])
         raise HTTPException(status_code=429, detail=MENSAJE_DEMASIADOS_INTENTOS)
 
+    # Memoria: el primer tramo debe parecer un identificador real. Si no, 404 sin
+    # consultar a Licencias ni cachear nada (bots que piden /wp-admin/..., etc.).
+    if not (IDENTIFICADOR_URL.fullmatch(cuit) and CUIT_EN_URL.fullmatch(cuit) and len(_clave_cuit(cuit)) == 11):
+        raise HTTPException(status_code=404, detail="No encontrado.")
+    try:
+        declarado = int(request.headers.get("content-length", "0") or 0)
+    except ValueError:
+        declarado = 0
+    if declarado > MAX_CUERPO_PROXY:
+        raise HTTPException(status_code=413, detail="El pedido es demasiado grande.")
+
     acceso = await obtener_acceso_web(cuit)
     if acceso is None:
         raise HTTPException(
@@ -545,7 +598,13 @@ async def proxy(cuit: str, path: str, request: Request):
         )
 
     req_id   = str(uuid.uuid4())
-    body_raw = await request.body()
+    # Se lee por tramos para cortar apenas se pasa del tope (Content-Length puede mentir).
+    cuerpo = bytearray()
+    async for bloque in request.stream():
+        cuerpo.extend(bloque)
+        if len(cuerpo) > MAX_CUERPO_PROXY:
+            raise HTTPException(status_code=413, detail="El pedido es demasiado grande.")
+    body_raw = bytes(cuerpo)
 
     # Pasamos los headers relevantes (Authorization, Content-Type)
     fwd_headers = {
@@ -600,6 +659,22 @@ def health():
         "clientes_conectados": len(connections),
         "relay": 2,
         "avisos_tienda": True,
+        # Solo cantidades, para diagnosticar memoria desde afuera.
+        "memoria": {
+            "web_access_cache": len(web_access_cache),
+            "connections": len(connections),
+            "pending": len(pending),
+            "capacidades": len(capacidades),
+            "autenticadas": len(autenticadas),
+            "avisos_pendientes": len(avisos_pendientes),
+            "ultimos_avisos": len(ultimos_avisos),
+            "nonces": len(nonces),
+            "rechazos": len(rechazos),
+            "intentos_ip": len(intentos_ip),
+            "logins_ip": len(logins_ip),
+            "logins_cuit": len(logins_cuit),
+            "origenes_sin_clave": len(origenes_sin_clave),
+        },
     }
 
 
