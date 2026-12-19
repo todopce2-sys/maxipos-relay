@@ -143,6 +143,8 @@ def test_proxy_movil_intacto(client):
 def test_health_no_expone_cuits(client):
     with client.websocket_connect(f"/ws/{CUIT}"):
         salud = client.get("/").json()
+        memoria = salud.pop("memoria")  # solo cantidades (diagnóstico de memoria)
+        assert all(isinstance(v, int) for v in memoria.values())
         assert salud == {"status": "ok", "clientes_conectados": 1, "relay": 2, "avisos_tienda": True}
         assert CUIT not in json.dumps(salud)
 
